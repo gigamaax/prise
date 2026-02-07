@@ -11,6 +11,7 @@ const io = @import("io.zig");
 const keybind = @import("keybind.zig");
 const lua_event = @import("lua_event.zig");
 const msgpack = @import("msgpack.zig");
+const session = @import("session.zig");
 const Surface = @import("Surface.zig");
 const TextInput = @import("TextInput.zig");
 const widget = @import("widget.zig");
@@ -266,14 +267,11 @@ pub const UI = struct {
     }
 
     pub fn getNextSessionName(self: *UI) ![]const u8 {
-        const home = std.posix.getenv("HOME") orelse return self.allocator.dupe(u8, AMORY_NAMES[0]);
-
-        const sessions_dir = try std.fs.path.join(self.allocator, &.{ home, ".local", "state", "prise", "sessions" });
-        defer self.allocator.free(sessions_dir);
-
-        var dir = std.fs.openDirAbsolute(sessions_dir, .{ .iterate = true }) catch {
+        const result = session.getSessionsDir(self.allocator) catch {
             return self.allocator.dupe(u8, AMORY_NAMES[0]);
         };
+        defer self.allocator.free(result.path);
+        var dir = result.dir;
         defer dir.close();
 
         var used = std.StringHashMap(void).init(self.allocator);
@@ -1031,6 +1029,20 @@ pub const UI = struct {
         if (std.mem.eql(u8, val, "right")) return "right";
         if (std.mem.eql(u8, val, "true")) return "true";
         return "false";
+    }
+
+    pub fn getDirectoryAsSession(self: *UI) bool {
+        _ = self.lua.getField(ziglua.registry_index, "prise_ui");
+        defer self.lua.pop(1);
+
+        _ = self.lua.getField(-1, "get_directory_as_session");
+
+        std.debug.assert(self.lua.typeOf(-1) == .function);
+
+        self.lua.call(.{ .args = 0, .results = 1 });
+        defer self.lua.pop(1);
+
+        return self.lua.toBoolean(-1);
     }
 
     pub fn update(self: *UI, event: lua_event.Event) !void {

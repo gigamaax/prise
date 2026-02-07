@@ -196,6 +196,27 @@ ui.setup({
 })
 ```
 
+# DIRECTORY AS SESSION
+
+**directory_as_session**
+:   Use the current directory's basename as the session name when starting prise
+    without specifying a session. Ignored if **-s** or **session attach** is used.
+    Default: **false**
+
+When enabled, running **prise** from **/home/user/my-project** will create a
+session named **my-project** (after sanitizing the name to contain only
+alphanumeric characters, dashes, and underscores).
+
+If a session with that name already exists, prise will exit with an error.
+
+Example:
+
+```lua
+ui.setup({
+    directory_as_session = true,
+})
+```
+
 # LEADER KEY
 
 **leader**

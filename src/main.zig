@@ -8,6 +8,7 @@ const msgpack = @import("msgpack.zig");
 const rpc = @import("rpc.zig");
 const server = @import("server.zig");
 const client = @import("client.zig");
+const session = @import("session.zig");
 const posix = std.posix;
 
 pub const version = build_options.version;
@@ -122,11 +123,11 @@ fn parseArgs(allocator: std.mem.Allocator, socket_path: []const u8) !?ParseResul
                 printSessionNameError("error: -s/--session requires a session name\n");
                 return error.MissingArgument;
             };
-            validateSessionName(name) catch |err| {
+            session.validateSessionName(name) catch |err| {
                 printSessionNameValidationError(err);
                 return err;
             };
-            if (sessionExists(allocator, name)) {
+            if (session.sessionExists(allocator, name)) {
                 var err_buf: [128]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "error: session '{s}' already exists\n", .{name}) catch return error.SessionAlreadyExists;
                 printSessionNameError(msg);
@@ -165,31 +166,6 @@ fn printVersion() !void {
     try stdout.interface.print("prise {s}\n", .{version});
 }
 
-const MAX_SESSION_NAME_LEN = 64;
-
-fn validateSessionName(name: []const u8) !void {
-    if (name.len == 0) return error.SessionNameEmpty;
-    if (name.len > MAX_SESSION_NAME_LEN) return error.SessionNameTooLong;
-    for (name) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') {
-            return error.SessionNameInvalid;
-        }
-    }
-}
-
-fn sessionExists(allocator: std.mem.Allocator, name: []const u8) bool {
-    const result = getSessionsDir(allocator) catch return false;
-    defer allocator.free(result.path);
-    var dir = result.dir;
-    defer dir.close();
-
-    var filename_buf: [256]u8 = undefined;
-    const filename = std.fmt.bufPrint(&filename_buf, "{s}.json", .{name}) catch return false;
-
-    dir.access(filename, .{}) catch return false;
-    return true;
-}
-
 fn printSessionNameError(msg: []const u8) void {
     std.fs.File.stderr().writeAll(msg) catch {};
 }
@@ -199,6 +175,7 @@ fn printSessionNameValidationError(err: anyerror) void {
         error.SessionNameEmpty => "error: session name cannot be empty\n",
         error.SessionNameTooLong => "error: session name must be 64 characters or fewer\n",
         error.SessionNameInvalid => "error: session name may only contain letters, numbers, dashes, and underscores\n",
+        error.DirectoryAsSessionNoCwd => "error: directory_as_session is enabled but could not get current directory\n",
         else => "error: invalid session name\n",
     };
     printSessionNameError(msg);
@@ -264,11 +241,11 @@ fn handleSessionCommand(allocator: std.mem.Allocator, args: *std.process.ArgIter
         try printSessionHelp();
         return null;
     } else if (std.mem.eql(u8, subcmd, "attach")) {
-        const session = if (args.next()) |s|
+        const session_name = if (args.next()) |s|
             try allocator.dupe(u8, s)
         else
             try findMostRecentSession(allocator);
-        return .{ .attach_session = session };
+        return .{ .attach_session = session_name };
     } else if (std.mem.eql(u8, subcmd, "list")) {
         try listSessions(allocator);
         return null;
@@ -413,6 +390,30 @@ fn runClient(allocator: std.mem.Allocator, socket_path: []const u8, args: ParseR
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     app.initial_cwd = posix.getcwd(&cwd_buf) catch null;
 
+    var dir_session_name_buf: [session.MAX_SESSION_NAME_LEN]u8 = undefined;
+    if (app.ui.getDirectoryAsSession() and app.new_session_name == null and app.attach_session == null) {
+        const cwd = app.initial_cwd orelse {
+            log.err("directory_as_session is enabled but could not get current directory", .{});
+            printSessionNameValidationError(error.DirectoryAsSessionNoCwd);
+            return error.DirectoryAsSessionNoCwd;
+        };
+
+        const basename = std.fs.path.basename(cwd);
+        if (basename.len == 0 or basename.len > session.MAX_SESSION_NAME_LEN) {
+            printSessionNameValidationError(error.SessionNameTooLong);
+            return error.SessionNameTooLong;
+        }
+
+        const name = try session.sanitizeSessionName(&dir_session_name_buf, basename);
+        if (session.sessionExists(allocator, name)) {
+            var err_buf: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&err_buf, "error: session '{s}' already exists\n", .{name}) catch return error.SessionAlreadyExists;
+            printSessionNameError(msg);
+            return error.SessionAlreadyExists;
+        }
+        app.new_session_name = name;
+    }
+
     try app.setup(&loop);
     try loop.run(.until_done);
 
@@ -421,21 +422,6 @@ fn runClient(allocator: std.mem.Allocator, socket_path: []const u8, args: ParseR
         posix.unlink(socket_path) catch {};
         return error.ConnectionRefused;
     }
-}
-
-fn getSessionsDir(allocator: std.mem.Allocator) !struct { dir: std.fs.Dir, path: []const u8 } {
-    const home = std.posix.getenv("HOME") orelse return error.NoHomeDirectory;
-    const sessions_dir = try std.fs.path.join(allocator, &.{ home, ".local", "state", "prise", "sessions" });
-
-    const dir = std.fs.openDirAbsolute(sessions_dir, .{ .iterate = true }) catch |err| {
-        allocator.free(sessions_dir);
-        if (err == error.FileNotFound) {
-            return error.NoSessionsFound;
-        }
-        return err;
-    };
-
-    return .{ .dir = dir, .path = sessions_dir };
 }
 
 fn listSessions(allocator: std.mem.Allocator) !void {
@@ -447,7 +433,7 @@ fn listSessionsTo(allocator: std.mem.Allocator, file: std.fs.File) !void {
     var writer = file.writer(&buf);
     defer writer.interface.flush() catch {};
 
-    const result = getSessionsDir(allocator) catch |err| {
+    const result = session.getSessionsDir(allocator) catch |err| {
         if (err == error.NoSessionsFound) {
             try writer.interface.print("No sessions found.\n", .{});
             return;
@@ -480,7 +466,7 @@ fn renameSession(allocator: std.mem.Allocator, old_name: []const u8, new_name: [
     var stdout = std.fs.File.stdout().writer(&buf);
     defer stdout.interface.flush() catch {};
 
-    const result = getSessionsDir(allocator) catch |err| {
+    const result = session.getSessionsDir(allocator) catch |err| {
         if (err == error.NoSessionsFound) {
             try stdout.interface.print("Session '{s}' not found.\n", .{old_name});
             return error.SessionNotFound;
@@ -527,7 +513,7 @@ fn deleteSession(allocator: std.mem.Allocator, name: []const u8) !void {
     var stdout = std.fs.File.stdout().writer(&buf);
     defer stdout.interface.flush() catch {};
 
-    const result = getSessionsDir(allocator) catch |err| {
+    const result = session.getSessionsDir(allocator) catch |err| {
         if (err == error.NoSessionsFound) {
             try stdout.interface.print("Session '{s}' not found.\n", .{name});
             return error.SessionNotFound;
@@ -719,7 +705,7 @@ fn killPty(allocator: std.mem.Allocator, socket_path: []const u8, pty_id: u32) !
 }
 
 fn findMostRecentSession(allocator: std.mem.Allocator) ![]const u8 {
-    const result = getSessionsDir(allocator) catch |err| {
+    const result = session.getSessionsDir(allocator) catch |err| {
         if (err == error.NoSessionsFound) {
             log.err("No sessions directory found", .{});
         }
@@ -765,6 +751,7 @@ test {
     _ = @import("msgpack.zig");
     _ = @import("rpc.zig");
     _ = @import("pty.zig");
+    _ = @import("session.zig");
     _ = @import("client.zig");
     _ = @import("redraw.zig");
     _ = @import("Surface.zig");

@@ -227,6 +227,7 @@ local POWERLINE_SYMBOLS = {
 ---@field leader? string Leader key sequence (default: "<D-k>")
 ---@field keybinds? PriseKeybinds Keybind definitions
 ---@field macos_option_as_alt? "false"|"left"|"right"|"true" macOS Option key behavior (default: "false")
+---@field directory_as_session? boolean Use current directory name as session name (default: false)
 
 ---@class PriseConfig
 ---@field theme PriseTheme
@@ -320,6 +321,7 @@ local config = {
         ["<leader>-"] = "floating_decrease_size",
     },
     macos_option_as_alt = "false",
+    directory_as_session = false,
 }
 
 local merge_config = utils.merge_config
@@ -432,6 +434,12 @@ end
 ---@return string
 function M.get_macos_option_as_alt()
     return config.macos_option_as_alt or "false"
+end
+
+---Get the directory_as_session setting
+---@return boolean
+function M.get_directory_as_session()
+    return config.directory_as_session or false
 end
 
 local RESIZE_STEP = 0.05 -- 5% step for keyboard resize
